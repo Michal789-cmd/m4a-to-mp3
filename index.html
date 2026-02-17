@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="description" content="Offline M4A → MP3 konvertor v prohlížeči (ffmpeg.wasm). Nic se nikam neuploaduje." />
+  <title>M4A → MP3 (GitHub Pages)</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; line-height: 1.45; }
+    .card { max-width: 860px; padding: 18px; border: 1px solid rgba(128,128,128,.35); border-radius: 14px; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    .muted { opacity: .8; font-size: 14px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+    label { font-weight: 700; }
+    input[type="range"] { width: 240px; }
+    button { padding: 10px 14px; border: 0; border-radius: 10px; cursor: pointer; font-weight: 700; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .primary { background: #2563eb; color: #fff; }
+    .secondary { background: rgba(128,128,128,.2); }
+    .status { font-size: 14px; font-weight: 700; }
+    .ok { color: #16a34a; }
+    .warn { color: #b45309; }
+    .log {
+      white-space: pre-wrap;
+      background: rgba(0,0,0,.82);
+      color: #d6e1ff;
+      padding: 12px;
+      border-radius: 12px;
+      min-height: 110px;
+      margin-top: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      overflow: auto;
+    }
+    .foot { margin-top: 14px; font-size: 12px; opacity: .75; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+</head>
+
+<body>
+  <div class="card">
+    <h1>M4A → MP3 konvertor (v prohlížeči)</h1>
+    <div class="muted">
+      Lokální převod pomocí <code>ffmpeg.wasm</code>. Nic se nikam neodesílá.
+      První spuštění stáhne FFmpeg (větší download), potom to jede z cache.
+    </div>
+
+    <div class="row">
+      <label for="file">Vyber M4A:</label>
+      <input id="file" type="file" accept=".m4a,audio/mp4,audio/aac,audio/m4a" />
+    </div>
+
+    <div class="row">
+      <label for="bitrate">Bitrate MP3:</label>
+      <input id="bitrate" type="range" min="96" max="320" step="16" value="192" />
+      <span id="bitrateVal" class="status">192 kbps</span>
+    </div>
+
+    <div class="row">
+      <button id="convert" class="primary" disabled>Převést na MP3</button>
+      <button id="download" class="secondary" disabled>Stáhnout MP3</button>
+      <span id="status" class="status"></span>
+    </div>
+
+    <div id="log" class="log">Log…</div>
+
+    <div class="foot">
+      Tip: Na mobilu může být konverze pomalejší. U delších souborů počítej s vyšší spotřebou RAM.
+    </div>
+  </div>
+
+  <script type="module">
+    /**
+     * GitHub Pages friendly:
+     * - Používáme single-thread FFmpeg core (nevyžaduje COOP/COEP hlavičky).
+     * - Vše je z CDN (žádný build).
+     */
+    import { FFmpeg } from "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js";
+    import { fetchFile } from "https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js";
+
+    const $file = document.getElementById("file");
+    const $convert = document.getElementById("convert");
+    const $download = document.getElementById("download");
+    const $bitrate = document.getElementById("bitrate");
+    const $bitrateVal = document.getElementById("bitrateVal");
+    const $status = document.getElementById("status");
+    const $log = document.getElementById("log");
+
+    let ffmpeg = null;
+    let outBlobUrl = null;
+    let outName = "output.mp3";
+
+    const CDN_CORE_BASE = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm";
+
+    function resetLog() {
+      $log.textContent = "";
+    }
+
+    function log(line) {
+      $log.textContent += ( $log.textContent ? "\n" : "" ) + line;
+      $log.scrollTop = $log.scrollHeight;
+    }
+
+    function setStatus(text, type = "") {
+      $status.textContent = text || "";
+      $status.className = "status " + (type || "");
+    }
+
+    function safeBaseName(filename) {
+      // odstraní nebezpečné znaky pro názvy souborů
+      return (filename || "audio")
+        .replace(/\.[^.]+$/, "")
+        .replace(/[^\p{L}\p{N}\-_ .]/gu, "_")
+        .trim() || "audio";
+    }
+
+    $bitrate.addEventListener("input", () => {
+      $bitrateVal.textContent = `${$bitrate.value} kbps`;
+    });
+
+    $file.addEventListener("change", () => {
+      const f = $file.files?.[0];
+      $convert.disabled = !f;
+
+      $download.disabled = true;
+      if (outBlobUrl) URL.revokeObjectURL(outBlobUrl);
+      outBlobUrl = null;
+
+      resetLog();
+      setStatus(f ? `Vybráno: ${f.name}` : "");
+      if (f) log(`Selected: ${f.name} (${f.type || "unknown"})`);
+    });
+
+    async function ensureFFmpeg() {
+      if (ffmpeg) return ffmpeg;
+
+      ffmpeg = new FFmpeg();
+      ffmpeg.on("log", ({ message }) => log(message));
+
+      setStatus("Načítám FFmpeg…", "warn");
+      log("Loading ffmpeg.wasm… (first run may download tens of MB)");
+
+      await ffmpeg.load({
+        coreURL: `${CDN_CORE_BASE}/ffmpeg-core.js`,
+        wasmURL: `${CDN_CORE_BASE}/ffmpeg-core.wasm`,
+        workerURL: `${CDN_CORE_BASE}/ffmpeg-core.worker.js`,
+      });
+
+      setStatus("FFmpeg připraven.", "ok");
+      log("FFmpeg loaded.");
+      return ffmpeg;
+    }
+
+    async function convertToMp3(file) {
+      await ensureFFmpeg();
+
+      // input name (keep extension)
+      const ext = (file.name.split(".").pop() || "m4a").toLowerCase();
+      const inName = `input.${ext}`;
+
+      // output file name
+      outName = `${safeBaseName(file.name)}.mp3`;
+
+      // cleanup previous run inside FS
+      try { await ffmpeg.deleteFile(inName); } catch {}
+      try { await ffmpeg.deleteFile("output.mp3"); } catch {}
+
+      setStatus("Čtu soubor…", "warn");
+      await ffmpeg.writeFile(inName, await fetchFile(file));
+
+      const br = `${$bitrate.value}k`;
+
+      setStatus("Konvertuji na MP3…", "warn");
+      log(`\n---\nCommand: ffmpeg -i ${inName} -vn -codec:a libmp3lame -b:a ${br} -ar 44100 output.mp3`);
+
+      // Convert to MP3
+      await ffmpeg.exec([
+        "-i", inName,
+        "-vn",
+        "-codec:a", "libmp3lame",
+        "-b:a", br,
+        "-ar", "44100",
+        "output.mp3"
+      ]);
+
+      setStatus("Připravuji výstup…", "warn");
+      const data = await ffmpeg.readFile("output.mp3");
+
+      const blob = new Blob([data.buffer], { type: "audio/mpeg" });
+      if (outBlobUrl) URL.revokeObjectURL(outBlobUrl);
+      outBlobUrl = URL.createObjectURL(blob);
+
+      setStatus("Hotovo ✅", "ok");
+      $download.disabled = false;
+    }
+
+    $convert.addEventListener("click", async () => {
+      const f = $file.files?.[0];
+      if (!f) return;
+
+      $convert.disabled = true;
+      $download.disabled = true;
+
+      try {
+        await convertToMp3(f);
+      } catch (err) {
+        console.error(err);
+        setStatus("Chyba při konverzi.", "warn");
+        log("\nERROR: " + (err?.message || String(err)));
+      } finally {
+        $convert.disabled = false;
+      }
+    });
+
+    $download.addEventListener("click", () => {
+      if (!outBlobUrl) return;
+
+      const a = document.createElement("a");
+      a.href = outBlobUrl;
+      a.download = outName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
+  </script>
+</body>
+</html>
