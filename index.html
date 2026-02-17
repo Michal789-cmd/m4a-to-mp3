@@ -71,11 +71,6 @@
   </div>
 
   <script type="module">
-    /**
-     * GitHub Pages friendly:
-     * - Používáme single-thread FFmpeg core (nevyžaduje COOP/COEP hlavičky).
-     * - Vše je z CDN (žádný build).
-     */
     import { FFmpeg } from "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js";
     import { fetchFile } from "https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js";
 
@@ -90,25 +85,26 @@
     let ffmpeg = null;
     let outBlobUrl = null;
     let outName = "output.mp3";
+    let blobWorkerUrl = null;
 
-    const CDN_CORE_BASE = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm";
+    // Core (single-thread) – funguje na GitHub Pages bez COOP/COEP hlaviček
+    const CORE_BASE = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm";
 
-    function resetLog() {
-      $log.textContent = "";
-    }
+    // Tohle je wrapper-worker z balíčku @ffmpeg/ffmpeg – GitHub Pages ho nechce jako cross-origin Worker.
+    // Vyřešíme to tak, že ho stáhneme fetch() a uděláme z něj Blob URL.
+    const WRAPPER_WORKER_URL =
+      "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/worker.js";
 
+    function resetLog() { $log.textContent = ""; }
     function log(line) {
-      $log.textContent += ( $log.textContent ? "\n" : "" ) + line;
+      $log.textContent += ($log.textContent ? "\n" : "") + line;
       $log.scrollTop = $log.scrollHeight;
     }
-
     function setStatus(text, type = "") {
       $status.textContent = text || "";
       $status.className = "status " + (type || "");
     }
-
     function safeBaseName(filename) {
-      // odstraní nebezpečné znaky pro názvy souborů
       return (filename || "audio")
         .replace(/\.[^.]+$/, "")
         .replace(/[^\p{L}\p{N}\-_ .]/gu, "_")
@@ -132,6 +128,23 @@
       if (f) log(`Selected: ${f.name} (${f.type || "unknown"})`);
     });
 
+    async function ensureWrapperWorkerBlobUrl() {
+      if (blobWorkerUrl) return blobWorkerUrl;
+
+      log("Preparing Worker (Blob URL)…");
+      const res = await fetch(WRAPPER_WORKER_URL, { cache: "force-cache" });
+      if (!res.ok) throw new Error(`Cannot fetch worker.js (${res.status})`);
+
+      const js = await res.text();
+
+      // Důležité: nastavíme správný MIME
+      const blob = new Blob([js], { type: "text/javascript" });
+      blobWorkerUrl = URL.createObjectURL(blob);
+
+      log("Worker prepared (Blob URL created).");
+      return blobWorkerUrl;
+    }
+
     async function ensureFFmpeg() {
       if (ffmpeg) return ffmpeg;
 
@@ -141,10 +154,12 @@
       setStatus("Načítám FFmpeg…", "warn");
       log("Loading ffmpeg.wasm… (first run may download tens of MB)");
 
+      const workerURL = await ensureWrapperWorkerBlobUrl();
+
       await ffmpeg.load({
-        coreURL: `${CDN_CORE_BASE}/ffmpeg-core.js`,
-        wasmURL: `${CDN_CORE_BASE}/ffmpeg-core.wasm`,
-        workerURL: `${CDN_CORE_BASE}/ffmpeg-core.worker.js`,
+        coreURL: `${CORE_BASE}/ffmpeg-core.js`,
+        wasmURL: `${CORE_BASE}/ffmpeg-core.wasm`,
+        workerURL, // ✅ blob URL místo cross-origin URL
       });
 
       setStatus("FFmpeg připraven.", "ok");
@@ -155,14 +170,12 @@
     async function convertToMp3(file) {
       await ensureFFmpeg();
 
-      // input name (keep extension)
       const ext = (file.name.split(".").pop() || "m4a").toLowerCase();
       const inName = `input.${ext}`;
 
-      // output file name
       outName = `${safeBaseName(file.name)}.mp3`;
 
-      // cleanup previous run inside FS
+      // cleanup FS
       try { await ffmpeg.deleteFile(inName); } catch {}
       try { await ffmpeg.deleteFile("output.mp3"); } catch {}
 
@@ -174,7 +187,6 @@
       setStatus("Konvertuji na MP3…", "warn");
       log(`\n---\nCommand: ffmpeg -i ${inName} -vn -codec:a libmp3lame -b:a ${br} -ar 44100 output.mp3`);
 
-      // Convert to MP3
       await ffmpeg.exec([
         "-i", inName,
         "-vn",
@@ -222,6 +234,12 @@
       document.body.appendChild(a);
       a.click();
       a.remove();
+    });
+
+    // uklid při unload
+    window.addEventListener("beforeunload", () => {
+      if (outBlobUrl) URL.revokeObjectURL(outBlobUrl);
+      if (blobWorkerUrl) URL.revokeObjectURL(blobWorkerUrl);
     });
   </script>
 </body>
